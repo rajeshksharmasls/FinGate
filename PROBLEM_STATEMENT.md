@@ -1,4 +1,4 @@
-# Problem statement · FinGate (`P2A-FINGATE`)
+# Problem statement · FinGate (`FINGATE`)
 
 ## The situation
 

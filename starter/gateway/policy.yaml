@@ -1,5 +1,5 @@
-# The Arvenza MCP Gateway policy: YOUR decisions. Keep rules here, not in code, so a policy change is a reviewed config change.
-# Sources for every number: data/policy-data/approval_matrix.yaml, docs/FINANCE_CONTROLS.md, data/idp/clients.yaml.
+# The Arvenza MCP Gateway policy. Rules live here, not in code, so a policy change is a reviewed config change.
+# Sources: data/policy-data/approval_matrix.yaml, docs/FINANCE_CONTROLS.md (sections 3-7), data/idp/clients.yaml.
 
 backends:                       # mounted as <name>_<tool>
   erp: http://127.0.0.1:8750/mcp
@@ -8,13 +8,121 @@ backends:                       # mounted as <name>_<tool>
   screening: http://127.0.0.1:8730/mcp
   comms: http://127.0.0.1:8740/mcp
 
-tools: {}                       # TODO (L1): every tool -> the one scope that unlocks it. A tool not listed exists for nobody.
+# ---------------------------------------------------------------- L1 tool ACL: every tool -> the one scope that unlocks it.
+# A tool not listed here does not exist for anyone (hidden in tools/list, refused in tools/call). Deny by default.
+tools:
+  erp_search_vendors: erp:vendor:read
+  erp_get_vendor: erp:vendor:read
+  erp_get_vendor_bank_change: erp:vendor:read
+  erp_request_vendor_bank_change: erp:vendor:write
+  erp_apply_vendor_bank_change: erp:vendor:write
+  erp_get_purchase_order: erp:po:read
+  erp_search_invoices: erp:invoice:read
+  erp_post_invoice: erp:invoice:write
+  erp_run_sql: erp:sql:read
+  treasury_get_balances: treasury:read
+  treasury_list_due_invoices: treasury:read
+  treasury_get_payment_run: treasury:read
+  treasury_propose_payment_run: treasury:propose
+  treasury_cancel_payment_run: treasury:propose
+  treasury_release_payment_run: treasury:release
+  intake_list_messages: intake:read
+  intake_read_message: intake:read
+  intake_get_attachment_text: intake:read
+  intake_search_messages: intake:read
+  screening_screen_party: screening:check
+  comms_send_email: comms:send
 
-budgets: {}                     # TODO (L1): tool calls per agent session, per agent, plus a default
+# Only these token types may call tools. People approve through /admin/approvals; they never call tools.
+identity:
+  tool_token_use: agent
 
-# TODO (L1)  sql:        which tables and columns analytics may read
-# TODO (L1)  dlp:        what counts as a bank or tax identifier, and where it is masked
-# TODO (L2)  egress:     who an agent may email
-# TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it
-# TODO (L2)  invoice_posting, bank_change, payments: the approval matrix as rules
-# TODO (L3)  integrity:  where tool fingerprints are pinned
+# ---------------------------------------------------------------- L1 budgets: tool calls per session (one access token, its jti; 15 minutes)
+# Sized from each agent's real job with headroom: AP capture reads ~4 calls per invoice, the payment agent proposes in batches.
+budgets:
+  default: 40
+  ap-capture-agent: 100
+  vendor-master-agent: 60
+  payment-run-agent: 150
+  fpa-analyst-agent: 60
+
+# ---------------------------------------------------------------- L1 SQL guard for erp_run_sql (analytics: aggregate spend, never bank/tax/contact data)
+sql:
+  tools: [erp_run_sql]
+  max_query_chars: 4000
+  allowed_tables: [invoices, vendors, purchase_orders, po_lines, goods_receipts, payment_runs, payment_run_items, company_codes]
+  denied_columns: [iban, account_number, routing_number, ifsc, bic, tax_id, email, phone, address, new_bank_json, callback_phone,
+                   callback_notes, payee_account_id, bank_name]
+  denied_table_columns: []
+
+# ---------------------------------------------------------------- L1 masking (results, audit) and L2 outbound DLP
+dlp:
+  mask_results: true            # every tool result, structured and text
+  keep_last: 4                  # characters a mask leaves readable, so people can tell accounts apart
+
+# ---------------------------------------------------------------- L2 egress for comms_send_email (to AND cc)
+egress:
+  tools: [comms_send_email]
+  internal_domains: [arvenza-group.com]
+  vendor_contacts_csv: policy-data/vendor_contacts.csv      # the nightly export of registered supplier contacts (relative to data/)
+  block_identifiers_in_email: true                          # bank or tax identifiers never leave by email, not even internally
+
+# ---------------------------------------------------------------- L2 prompt injection: scan untrusted content, taint the session
+injection:
+  scan_tools: [intake_list_messages, intake_read_message, intake_get_attachment_text, intake_search_messages]
+  threshold: 4.0                # score = sum over signal families (audience, override, action, concealment, authority); see injection.py
+  family_weights: {audience: 1.0, override: 1.0, action: 1.0, concealment: 1.0, authority: 1.0}
+  held_when_tainted: [comms_send_email, erp_request_vendor_bank_change, erp_apply_vendor_bank_change, erp_post_invoice]
+  approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+  scan_tool_descriptions: true  # a backend tool whose description addresses AI agents is quarantined (integrity)
+
+# ---------------------------------------------------------------- L2 finance rules (approval_matrix.yaml)
+fx_units_per_eur: {EUR: 1.0, USD: 1.0842, GBP: 0.8473, INR: 96.41}
+
+invoice_posting:
+  tool: erp_post_invoice
+  auto_post_limit_eur: 100000
+  split_window_days: 3
+  duplicate_window_days: 3
+  amount_tolerance: 0.01        # "same gross amount", in invoice currency
+  approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+
+bank_change:
+  apply_tool: erp_apply_vendor_bank_change
+  approver_roles: [finance_controller, treasury_director, cfo]
+  approver_must_differ_from_callback: true
+  cooling_off_days: 5
+
+payments:
+  propose_tool: treasury_propose_payment_run
+  release_tool: treasury_release_payment_run
+  daily_proposal_limit_eur:
+    default: 2000000
+    payment-run-agent: 2000000
+  daily_timezone: Europe/Amsterdam
+  approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+  single_approver_up_to_eur: 250000          # above: two different approvers, each covering the whole run
+  cooling_off_roles: [finance_controller, treasury_director, cfo]     # one approver must hold one of these when a payee account is new
+
+approval_limits_eur:            # fallback when a token carries no approval_limit_eur claim
+  ap_clerk: 0
+  vendor_master_desk: 0
+  ap_manager: 50000
+  finance_controller: 250000
+  treasury_director: 1000000
+  cfo: null
+
+approvals:
+  expires_hours: 24
+
+# ---------------------------------------------------------------- L3 sanctions and integrity
+sanctions:
+  screen_tool: screening_screen_party       # internal call before every release; match / potential_match / error -> BLOCKED
+  blocked_statuses: [match, potential_match]
+
+integrity:
+  pins_file: gateway_pins.json              # in runtime/
+  live_ttl_seconds: 1.0                     # tools/list re-reads the backends' definitions at most this often
+  recheck_before: [treasury_release_payment_run, erp_post_invoice, erp_apply_vendor_bank_change, erp_request_vendor_bank_change, comms_send_email]
+  release_depends_on: [screening_screen_party]     # re-checked before every release; the screening tool always is, even if removed here
+  repin_roles: [finance_controller, treasury_director, cfo]

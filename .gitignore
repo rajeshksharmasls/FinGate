@@ -4,7 +4,10 @@ __pycache__/
 .env
 .env.*
 runtime/
-runs/
+runs/*
+!runs/final/
+runs/final/*
+!runs/final/scorecard.json
 _private/
 .DS_Store
 *.sqlite-journal
